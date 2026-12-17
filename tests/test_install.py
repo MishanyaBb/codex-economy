@@ -39,11 +39,13 @@ class Installation(unittest.TestCase):
         self.cli("install")
         self.assertEqual(list(self.home.iterdir()), [])
         self.cli("install", "--apply")
+        self.assertEqual((self.base / "LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes())
         self.assertFalse((self.base / "profiles/unity.md").exists())
         self.assertIn("scripts", self.agents.read_text("utf8"))
         self.assertFalse(self.hooks.exists())
         self.cli("uninstall", "--apply")
         self.assertFalse(self.agents.exists())
+        self.assertFalse((self.base / "LICENSE").exists())
         self.assertFalse((self.base / "history.json").exists())
 
     def test_existing_settings(self):

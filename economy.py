@@ -18,7 +18,7 @@ STATE = BASE / "history.json"
 RTK = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "rtk/config.toml"
 BEGIN, END = "<!-- Codex Economy begin -->", "<!-- Codex Economy end -->"
 FILES = ("scripts/eco_dev.py", "scripts/eco_profiles.py", "profiles/general.md",
-         "profiles/unity.md", "profiles/1c.md", "economy-check.md", "usage.md", "INSTALL.md", "VERSION")
+         "profiles/unity.md", "profiles/1c.md", "economy-check.md", "usage.md", "INSTALL.md", "VERSION", "LICENSE")
 PATHS = {key: BASE / key for key in FILES}
 PATHS.update(agents=HOME / "AGENTS.md", hooks=HOME / "hooks.json", rtk=RTK)
 
