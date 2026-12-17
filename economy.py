@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -12,15 +14,28 @@ import tomllib
 import uuid
 
 SRC = Path(__file__).resolve().parent
-HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
-BASE = HOME / "codex-economy"
-STATE = BASE / "history.json"
+CODEX = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+XDG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+OPEN = Path(os.environ.get("OPENCODE_CONFIG_DIR") or XDG / "opencode").resolve()
 RTK = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "rtk/config.toml"
 BEGIN, END = "<!-- Codex Economy begin -->", "<!-- Codex Economy end -->"
 FILES = ("scripts/eco_dev.py", "scripts/eco_profiles.py", "profiles/general.md",
          "profiles/unity.md", "profiles/1c.md", "economy-check.md", "usage.md", "INSTALL.md", "VERSION", "LICENSE")
-PATHS = {key: BASE / key for key in FILES}
-PATHS.update(agents=HOME / "AGENTS.md", hooks=HOME / "hooks.json", rtk=RTK)
+
+
+def detect_host(host):
+    if host != "auto":
+        return host
+    if os.environ.get("OPENCODE") or os.environ.get("OPENCODE_CONFIG_DIR"):
+        if os.environ.get("CODEX_THREAD_ID"):
+            raise ValueError("Both hosts detected. Pass --host codex or --host opencode")
+        return "opencode"
+    if os.environ.get("CODEX_THREAD_ID"):
+        return "codex"
+    available = [h for h in ("codex", "opencode") if shutil.which(h)]
+    if len(available) == 1:
+        return available[0]
+    raise ValueError("Specify --host codex or --host opencode")
 
 
 def read(path):
@@ -53,10 +68,13 @@ def quote(path):
     return "'" + str(path).replace("'", "''") + "'"
 
 
-def make_rules(old, profiles, managed):
-    cli = f"& {quote(sys.executable)} -B -X utf8 {quote(BASE / 'scripts/eco_dev.py')}"
-    rules = (SRC / "rules.md").read_text("utf-8").strip()
-    rules = rules.replace("@BASE@", str(BASE)).replace("@CLI@", cli).replace("@PROFILES@", profiles)
+def make_rules(old, profiles, managed, base, source):
+    script = base / "scripts/eco_dev.py"
+    cli = f"& {quote(sys.executable)} -B -X utf8 {quote(script)}"
+    bash = shlex.join([Path(sys.executable).as_posix(), "-B", "-X", "utf8", script.as_posix()])
+    rules = (source / "rules.md").read_text("utf-8").strip()
+    rules = rules.replace("@BASE@", str(base)).replace("@CLI@", cli).replace("@PROFILES@", profiles)
+    rules = rules.replace("@BASHCLI@", bash)
     block = BEGIN + "\n" + rules + "\n" + END + "\n"
     text = (old or b"").decode("utf-8")
     if BEGIN in text or END in text:
@@ -88,15 +106,64 @@ def plan_rtk(old):
     return {"rtk": config, "hooks": raw}
 
 
+def opencode_options(args, previous, rtk):
+    options = previous.get("opencode", {}).copy()
+    options["rtk"] = shutil.which("rtk") if rtk else None
+    mcp = options.setdefault("mcp", {}).copy()
+    options["mcp"] = mcp
+    if args.reset_integrations:
+        mcp.clear()
+        options.pop("model", None)
+    if args.serena:
+        exe = shutil.which("serena")
+        if not exe:
+            raise ValueError("Install Serena first or omit --serena")
+        mcp["serena"] = [exe, "start-mcp-server", "--context", "ide",
+                         "--mode", "no-onboarding", "--mode", "no-memories", "--enable-web-dashboard", "false"]
+    if args.context_mode:
+        node = shutil.which("node")
+        server = args.context_mode.resolve(strict=True)
+        if not node or not server.is_file() or server.name != "server.mjs":
+            raise ValueError("Expected Node.js and a trusted Context Mode server.mjs")
+        mcp["context_mode"] = [node, str(server), "--agent", "opencode"]
+    if args.helper_model:
+        if not re.fullmatch(r"[\w.-]+/[\w./:-]+", args.helper_model):
+            raise ValueError("Use a provider/model ID from opencode models")
+        options["model"] = args.helper_model
+    return options
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", nargs="?", default="status",
                         choices=["status", "install", "update", "restore", "uninstall"])
     parser.add_argument("--profiles", nargs="+", choices=["general", "1c", "unity"])
-    parser.add_argument("--rtk", action="store_true", help="Add RTK exclusions and PreToolUse hook")
+    parser.add_argument("--host", choices=["auto", "codex", "opencode"], default="auto")
+    parser.add_argument("--serena", action="store_true", help="OpenCode: enable installed Serena MCP")
+    parser.add_argument("--context-mode", type=Path, metavar="SERVER.MJS", help="OpenCode: enable Context Mode MCP")
+    parser.add_argument("--helper-model", help="OpenCode: optional provider/model for economy-helper")
+    parser.add_argument("--rtk", action="store_true", help="Enable RTK through the selected host")
+    parser.add_argument("--reset-integrations", action="store_true",
+                        help="OpenCode: reset RTK, MCP and helper model before applying selected options")
     parser.add_argument("--apply", action="store_true", help="Write changes. Default is preview.")
     args = parser.parse_args()
-    for folder in (BASE, BASE / "profiles", BASE / "scripts", RTK.parent):
+    host = detect_host(args.host)
+    oc = host == "opencode"
+    HOME = OPEN if oc else CODEX
+    if OPEN == CODEX:
+        raise ValueError("OpenCode and Codex must use separate configuration directories")
+    BASE = HOME / "codex-economy"
+    STATE = BASE / "history.json"
+    PATHS = {key: BASE / key for key in FILES}
+    PATHS["agents"] = HOME / "AGENTS.md"
+    if oc:
+        PATHS.update(plugin=HOME / "plugins/codex-economy.js", helper=HOME / "agents/economy-helper.md")
+    else:
+        if args.serena or args.context_mode or args.helper_model or args.reset_integrations:
+            raise ValueError("OpenCode options require --host opencode")
+        PATHS.update(hooks=HOME / "hooks.json", rtk=RTK)
+    print("Host:", host, HOME)
+    for folder in {BASE, *(p.parent for p in PATHS.values())}:
         if folder.is_symlink() or folder.is_junction():
             raise ValueError(f"Directory link refused: {folder}")
     state = read(STATE)
@@ -110,7 +177,10 @@ def main():
         print("Installed:", history[-1]["version"] if history else "no", "Snapshots:", len(history))
         if history:
             print("Profiles:", history[-1]["profiles"], "RTK option:", history[-1]["rtk"])
-        for tool in ("git", "rg", "rtk", "ast-grep", "ccusage", "serena", "codex"):
+            if oc:
+                options = history[-1]["opencode"]
+                print("MCP requested:", list(options["mcp"]), "Helper:", options.get("model", "default"))
+        for tool in ("git", "rg", "rtk", "ast-grep", "serena", host, "node" if oc else "ccusage"):
             print(tool, shutil.which(tool) or "missing")
         if not drift:
             return
@@ -120,29 +190,43 @@ def main():
         raise ValueError("No installation to change")
     targets = {}
     if args.action in ("install", "update"):
-        if (HOME / "AGENTS.override.md").exists():
+        if not oc and (HOME / "AGENTS.override.md").exists():
             raise ValueError("AGENTS.override.md found. Resolve instruction priority before installing.")
         previous = history[-1] if history else {}
         profiles = " ".join(sorted(set(args.profiles or previous.get("profiles", "general").split()) | {"general"}))
-        rtk = args.rtk or previous.get("rtk", False)
+        rtk = args.rtk or (not args.reset_integrations and previous.get("rtk", False))
         if rtk and not shutil.which("rtk"):
             raise ValueError("Install RTK first or omit --rtk")
-        for key in FILES:
+        source = SRC / "opencode" if oc else SRC
+        options = opencode_options(args, previous, rtk) if oc else {}
+        files = FILES + ("plugin", "helper") if oc else FILES
+        for key in files:
             old.setdefault(key, read(PATHS[key]))
             if key not in known and old[key] is not None:
                 raise ValueError(f"Unmanaged file: {PATHS[key]}")
             if key.startswith("profiles/") and Path(key).stem not in profiles.split():
                 targets[key] = None
                 continue
-            value = (SRC / key).read_bytes()
+            if key == "plugin":
+                js = (source / "plugin.js").read_text("utf8")
+                value = js.replace("/* ECONOMY_OPTIONS */ {}", json.dumps(options)).encode()
+            elif key == "helper":
+                agent = (source / "agent.md").read_text("utf8")
+                if options.get("model"):
+                    agent = agent.replace("mode: subagent", "mode: subagent\nmodel: " + options["model"])
+                value = agent.encode()
+            elif key in ("usage.md", "economy-check.md", "INSTALL.md"):
+                value = (source / key).read_bytes()
+            else:
+                value = (SRC / key).read_bytes()
             if key == "INSTALL.md":
                 value = value.replace(b"@CHECKOUT@", str(SRC).encode())
             if key == "economy-check.md":
                 value = value.replace(b"~/.codex/", (BASE.as_posix()+"/").encode())
             targets[key] = value
         old.setdefault("agents", read(PATHS["agents"]))
-        targets["agents"] = make_rules(old["agents"], profiles, "agents" in known)
-        if rtk:
+        targets["agents"] = make_rules(old["agents"], profiles, "agents" in known, BASE, source)
+        if rtk and not oc:
             for key in ("rtk", "hooks"):
                 old.setdefault(key, read(PATHS[key]))
             targets.update(plan_rtk(old))
@@ -150,7 +234,7 @@ def main():
         if not changes and previous.get("rtk") == rtk:
             print("Already up to date")
             return
-        history.append(dict(version=targets["VERSION"].decode().strip(), profiles=profiles, rtk=rtk,
+        history.append(dict(version=targets["VERSION"].decode().strip(), profiles=profiles, rtk=rtk, opencode=options,
                             before={k: base64.b64encode(old[k]).decode() if old[k] is not None else None
                                     for k in changes},
                             after={k: digest(v) for k, v in changes.items()}))
@@ -187,7 +271,7 @@ def main():
         for key in reversed(done):
             write(PATHS[key], old[key])
         raise
-    print("Done. Open a new Codex chat. Review hook trust separately if enabled.")
+    print("Done. Restart OpenCode." if oc else "Done. Open a new Codex chat. Review hook trust separately if enabled.")
 
 
 if __name__ == "__main__":

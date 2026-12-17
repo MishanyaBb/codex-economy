@@ -60,7 +60,10 @@ def memory(args):
     if not root.is_dir():
         raise ValueError("Expected a project directory")
     key = hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()
-    folder = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "project-maps" / key
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    if BASE.parent.name == "codex-economy" and (BASE.parent / "history.json").is_file():
+        home = BASE.parent.parent
+    folder = home / "project-maps" / key
     if args.init:
         if folder.resolve().is_relative_to(root):
             raise ValueError("Project would contain its own private map")

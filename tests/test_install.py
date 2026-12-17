@@ -30,7 +30,7 @@ class Installation(unittest.TestCase):
                         PATH=str(self.root) + os.pathsep + os.environ["PATH"])
 
     def cli(self, *args, success=True):
-        p = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ROOT / "economy.py"), *args],
+        p = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ROOT / "economy.py"), "--host", "codex", *args],
                            env=self.env, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(p.returncode == 0, success, p.stderr + p.stdout)
         return p.stdout
