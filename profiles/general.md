@@ -1,0 +1,1 @@
+Use project docs, manifests, CI and existing scripts to identify the stack. Run relevant native lint, build and focused tests after changes. For empty projects follow the requested stack and recheck the profile once sources exist. Avoid unrelated toolchains.

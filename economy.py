@@ -1,0 +1,197 @@
+"""Codex Economy for Windows. Python 3.12+. Run without arguments to inspect."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import tomllib
+import uuid
+
+SRC = Path(__file__).resolve().parent
+HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+BASE = HOME / "codex-economy"
+STATE = BASE / "history.json"
+RTK = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "rtk/config.toml"
+BEGIN, END = "<!-- Codex Economy begin -->", "<!-- Codex Economy end -->"
+FILES = ("scripts/eco_dev.py", "scripts/eco_profiles.py", "profiles/general.md",
+         "profiles/unity.md", "profiles/1c.md", "economy-check.md", "usage.md", "INSTALL.md", "VERSION")
+PATHS = {key: BASE / key for key in FILES}
+PATHS.update(agents=HOME / "AGENTS.md", hooks=HOME / "hooks.json", rtk=RTK)
+
+
+def read(path):
+    if path.is_symlink() or path.is_junction():
+        raise ValueError(f"Link refused: {path}")
+    return path.read_bytes() if path.exists() else None
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def write(path, data):
+    if data is None:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(data)
+            out.close()
+            temp.replace(path)
+        finally:
+            out.close()
+            temp.unlink(missing_ok=True)
+
+
+def quote(path):
+    return "'" + str(path).replace("'", "''") + "'"
+
+
+def make_rules(old, profiles, managed):
+    cli = f"& {quote(sys.executable)} -B -X utf8 {quote(BASE / 'scripts/eco_dev.py')}"
+    rules = (SRC / "rules.md").read_text("utf-8").strip()
+    rules = rules.replace("@BASE@", str(BASE)).replace("@CLI@", cli).replace("@PROFILES@", profiles)
+    block = BEGIN + "\n" + rules + "\n" + END + "\n"
+    text = (old or b"").decode("utf-8")
+    if BEGIN in text or END in text:
+        if not managed or text.count(BEGIN) != 1 or text.count(END) != 1 or text.index(END) < text.index(BEGIN):
+            raise ValueError("Ambiguous AGENTS.md markers")
+        return (text[:text.index(BEGIN)] + block.rstrip() + text.split(END)[1]).encode()
+    return ((old or b"") + (b"\n\n" if old else b"") + block.encode())
+
+
+def plan_rtk(old):
+    template = (SRC / "rtk.toml").read_bytes()
+    config = old["rtk"] or b""
+    parsed = tomllib.loads(config.decode("utf-8-sig"))
+    required = tomllib.loads(template.decode())["hooks"]["exclude_commands"]
+    if "hooks" not in parsed:
+        config += b"\n" + template
+        tomllib.loads(config.decode("utf-8-sig"))
+    elif not set(required).issubset(parsed["hooks"].get("exclude_commands", [])):
+        raise ValueError("Merge the exclusions from rtk.toml into existing [hooks] first, or omit --rtk")
+    raw = old["hooks"]
+    data = json.loads(raw) if raw is not None else {}
+    entries = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    hook = {"type": "command", "command": "rtk hook codex"}
+    if not any(e.get("matcher") == "Bash" and hook in e.get("hooks", []) for e in entries):
+        if any("rtk hook codex" in str(e) for e in entries):
+            raise ValueError("Existing custom RTK hook. Review it separately.")
+        entries.append({"matcher": "Bash", "hooks": [hook]})
+        raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode()
+    return {"rtk": config, "hooks": raw}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", default="status",
+                        choices=["status", "install", "update", "restore", "uninstall"])
+    parser.add_argument("--profiles", nargs="+", choices=["general", "1c", "unity"])
+    parser.add_argument("--rtk", action="store_true", help="Add RTK exclusions and PreToolUse hook")
+    parser.add_argument("--apply", action="store_true", help="Write changes. Default is preview.")
+    args = parser.parse_args()
+    for folder in (BASE, BASE / "profiles", BASE / "scripts", RTK.parent):
+        if folder.is_symlink() or folder.is_junction():
+            raise ValueError(f"Directory link refused: {folder}")
+    state = read(STATE)
+    history = json.loads(state) if state else []
+    known = {}
+    for record in history:
+        known.update(record["after"])
+    old = {key: read(path) for key, path in PATHS.items() if key in known}
+    drift = [key for key, sha in known.items() if digest(old[key]) != sha]
+    if args.action == "status":
+        print("Installed:", history[-1]["version"] if history else "no", "Snapshots:", len(history))
+        if history:
+            print("Profiles:", history[-1]["profiles"], "RTK option:", history[-1]["rtk"])
+        for tool in ("git", "rg", "rtk", "ast-grep", "ccusage", "serena", "codex"):
+            print(tool, shutil.which(tool) or "missing")
+        if not drift:
+            return
+    if drift:
+        raise ValueError("Local modifications, reconcile before changing: " + ", ".join(drift))
+    if not history and args.action != "install":
+        raise ValueError("No installation to change")
+    targets = {}
+    if args.action in ("install", "update"):
+        if (HOME / "AGENTS.override.md").exists():
+            raise ValueError("AGENTS.override.md found. Resolve instruction priority before installing.")
+        previous = history[-1] if history else {}
+        profiles = " ".join(sorted(set(args.profiles or previous.get("profiles", "general").split()) | {"general"}))
+        rtk = args.rtk or previous.get("rtk", False)
+        if rtk and not shutil.which("rtk"):
+            raise ValueError("Install RTK first or omit --rtk")
+        for key in FILES:
+            old.setdefault(key, read(PATHS[key]))
+            if key not in known and old[key] is not None:
+                raise ValueError(f"Unmanaged file: {PATHS[key]}")
+            if key.startswith("profiles/") and Path(key).stem not in profiles.split():
+                targets[key] = None
+                continue
+            value = (SRC / key).read_bytes()
+            if key == "INSTALL.md":
+                value = value.replace(b"@CHECKOUT@", str(SRC).encode())
+            if key == "economy-check.md":
+                value = value.replace(b"~/.codex/", (BASE.as_posix()+"/").encode())
+            targets[key] = value
+        old.setdefault("agents", read(PATHS["agents"]))
+        targets["agents"] = make_rules(old["agents"], profiles, "agents" in known)
+        if rtk:
+            for key in ("rtk", "hooks"):
+                old.setdefault(key, read(PATHS[key]))
+            targets.update(plan_rtk(old))
+        changes = {k: v for k, v in targets.items() if old[k] != v}
+        if not changes and previous.get("rtk") == rtk:
+            print("Already up to date")
+            return
+        history.append(dict(version=targets["VERSION"].decode().strip(), profiles=profiles, rtk=rtk,
+                            before={k: base64.b64encode(old[k]).decode() if old[k] is not None else None
+                                    for k in changes},
+                            after={k: digest(v) for k, v in changes.items()}))
+    else:
+        while history:
+            record = history.pop()
+            for key, data in record["before"].items():
+                targets[key] = base64.b64decode(data, validate=True) if data is not None else None
+            if args.action == "restore":
+                break
+        changes = {k: v for k, v in targets.items() if old[k] != v}
+    print("Applying" if args.apply else "Preview", args.action)
+    for key, value in changes.items():
+        print("Remove" if value is None else "Write", PATHS[key])
+    if not args.apply:
+        return
+    BASE.mkdir(parents=True, exist_ok=True)
+    # Save original bytes on disk before touching shared files.
+    backup = BASE / ("backup-" + uuid.uuid4().hex + ".json")
+    write(backup, json.dumps({k: base64.b64encode(v).decode() if v is not None else None
+                              for k, v in {**old, "history": state}.items() if k in changes or k == "history"}).encode())
+    print("Local backup:", backup)
+    done = []
+    try:
+        for key, value in changes.items():
+            if read(PATHS[key]) != old[key]:
+                raise ValueError(f"Concurrent change: {key}")
+            write(PATHS[key], value)
+            done.append(key)
+        if read(STATE) != state:
+            raise ValueError("Concurrent history change")
+        write(STATE, json.dumps(history, indent=2).encode() if history else None)
+    except BaseException:
+        for key in reversed(done):
+            write(PATHS[key], old[key])
+        raise
+    print("Done. Open a new Codex chat. Review hook trust separately if enabled.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        sys.exit(f"Stopped: {error}")

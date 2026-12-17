@@ -1,0 +1,6 @@
+[hooks]
+exclude_commands = [
+    'ls', 'cat', 'diff', 'ps', 'curl', 'wget',
+    # Keep native Git output for --no-index, stopping option matching at a standalone --.
+    '^git\s+(?:.*\s)?diff\s+(?:(?:[^-\s]|-[^-\s]|--\S)\S*\s+)*["\x27]?--no-index["\x27]?(?:\s|$)',
+]

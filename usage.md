@@ -1,0 +1,1 @@
+Summarize this chat only. Require CODEX_THREAD_ID, then capture `ccusage codex session --offline --no-cost --json --id $env:CODEX_THREAD_ID`. Verify sessionId ends in that ID. Report uncached inputTokens, cacheReadTokens, outputTokens, totalTokens and model breakdown. Avoid double counting reasoning or cache. If unavailable, explain briefly. Never infer subscription usage.
