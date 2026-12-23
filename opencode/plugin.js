@@ -1,20 +1,11 @@
 // OpenCode server plugin. No npm dependencies or access to provider credentials.
+import { Schema } from "effect"
 import { spawnSync } from "node:child_process"
 
 const settings = /* ECONOMY_OPTIONS */ {}
 const supported = /^(?:git status(?: --(?:short|branch))*|git diff(?: --(?:cached|staged|stat))*|rg(?: [a-zA-Z0-9_./][a-zA-Z0-9_./-]*)+)$/
 function eligible(cmd) {
   return typeof cmd === "string" && cmd.length <= 2048 && !/[\r\n]/.test(cmd) && supported.test(cmd)
-}
-
-// OpenCode evaluates the rewritten command. Keep the original whenever a
-// project or agent has command-specific rules, including ask and deny rules.
-function scopedShellPolicy(config) {
-  const entries = [config, ...Object.values(config.agent ?? {}), ...Object.values(config.agents ?? {})]
-  return entries.some(entry => {
-    const bash = entry?.permission?.bash
-    return (bash && typeof bash === "object") || entry?.permissions != null
-  })
 }
 
 function rewrite(cmd, directory) {
@@ -26,60 +17,37 @@ function rewrite(cmd, directory) {
   return [0, 3].includes(result.status) && proposed === "rtk " + cmd ? proposed : cmd
 }
 
-function summarize(rows, sessionID) {
-  const models = new Map(), seen = new Set()
-  let missing = 0, pending = 0
-  for (const {info} of rows) {
-    if (info?.role !== "assistant" || info.sessionID !== sessionID || !info.id || seen.has(info.id)) continue
-    seen.add(info.id)
-    if (info.time && !info.time.completed) { pending++; continue }
-    const t = info.tokens
-    if (!Number.isFinite(t?.input) || !Number.isFinite(t?.output)) { missing++; continue }
-    const name = (info.providerID ?? "?") + "/" + (info.modelID ?? "?")
-    const m = models.get(name) ?? {messages:0,input:0,output:0,reasoning:0,cacheRead:0,cacheWrite:0,total:0}
-    m.messages++
-    m.input += t.input
-    m.output += t.output
-    m.reasoning += t.reasoning ?? 0
-    m.cacheRead += t.cache?.read ?? 0
-    m.cacheWrite += t.cache?.write ?? 0
-    // Use provider totals only. Reasoning may already be counted as output.
-    m.total = Number.isFinite(t.total) && m.total !== null ? m.total + t.total : null
-    models.set(name, m)
-  }
-  const totals = {}
-  for (const key of ["messages","input","output","reasoning","cacheRead","cacheWrite","total"]) {
-    const values = [...models.values()].map(m => m[key])
-    totals[key] = values.length && values.every(Number.isFinite) ? values.reduce((a,b)=>a+b,0) : null
-  }
-  return JSON.stringify({scope:"current session only",missing,pending,totals,models:Object.fromEntries(models)})
-}
-
-export default async function Economy({client, directory}) {
-  let scoped = false
-  return {
-    config: async config => {
-      scoped = scopedShellPolicy(config)
-      for (const [name,command] of Object.entries(settings.mcp ?? {})) {
-        config.mcp ??= {}
-        if (!(name in config.mcp)) config.mcp[name] = {type:"local",command,enabled:true}
-      }
-    },
-    "tool.execute.before": async ({tool}, output) => {
-      if (scoped || tool !== "bash" || !output.args?.command) return
-      output.args.command = rewrite(output.args.command, directory)
-    },
-    tool: {
-      economy_usage: {
-        description: "Read OpenCode token counts for this session only, grouped by provider/model. No cost or quota estimates.",
-        args: {},
+export default {
+  id: "codex-economy",
+  async setup(ctx) {
+    await ctx.mcp.transform(editor => {
+      for (const [name, command] of Object.entries(settings.mcp ?? {}))
+        if (!editor.get(name)) editor.set(name, {type:"local", command})
+    })
+    if (settings.rtk) await ctx.tool.hook("execute.before", async event => {
+      if (event.tool !== "shell" || event.codemode) return
+      const command = event.input?.command
+      const next = rewrite(command, ctx.location.directory)
+      if (next === command) return
+      // Check the original command before the host checks the rewritten one.
+      await ctx.permission.assert({sessionID:event.sessionID, agent:event.agent,
+        action:"shell", resources:[command]})
+      event.input = {...event.input, command:next}
+    })
+    await ctx.tool.transform(editor => {
+      if (editor.get("economy_usage")) return
+      editor.add({
+        name:"economy_usage", description:"Return current OpenCode session token usage. No quota or cost estimates.",
+        input:Schema.Struct({}), options:{codemode:false},
         async execute(_, {sessionID}) {
           if (!sessionID) throw new Error("No active session")
-          const result = await client.session.messages({path:{id:sessionID},query:{directory}})
-          if (result.error || !Array.isArray(result.data)) throw new Error("OpenCode session statistics unavailable")
-          return summarize(result.data, sessionID)
+          const {tokens:t} = await ctx.session.get({sessionID})
+          if (!t) throw new Error("OpenCode session statistics unavailable")
+          return {content:JSON.stringify({scope:"current session only", input:t.input, output:t.output,
+            reasoning:t.reasoning, cacheRead:t.cache.read, cacheWrite:t.cache.write,
+            total:t.input+t.output+t.reasoning+t.cache.read+t.cache.write})}
         }
-      }
-    }
+      })
+    })
   }
 }

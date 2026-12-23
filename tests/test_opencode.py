@@ -48,6 +48,9 @@ class OpenCodeInstallation(unittest.TestCase):
         self.cli("install", "--profiles", "unity", "1c", "--rtk", "--apply")
         self.assertTrue(self.agents.read_bytes().startswith(original))
         self.assertTrue(self.plugin.exists())
+        self.assertIn("ctx.tool.transform", self.plugin.read_text("utf8"))
+        self.assertEqual(len(list(self.config.glob("skills/*/SKILL.md"))), 5)
+        self.assertTrue((self.base / "profiles/unity-live.md").exists())
         self.assertTrue((self.base / "scripts/eco_dev.py").exists())
         result = subprocess.check_output([sys.executable, "-B", "-X", "utf8",
                                           str(self.base / "scripts/eco_dev.py"), "memory",
@@ -60,6 +63,8 @@ class OpenCodeInstallation(unittest.TestCase):
         self.assertIn("Already up to date", self.cli("install", "--apply"))
         self.cli("update", "--profiles", "1c", "--apply")
         self.assertTrue((self.base / "profiles/1c.md").exists())
+        self.assertFalse((self.config / "skills/unity-map/SKILL.md").exists())
+        self.assertTrue((self.config / "skills/codex-handoff/SKILL.md").exists())
         self.cli("restore", "--apply")
         self.assertTrue((self.base / "profiles/unity.md").exists())
         self.cli("uninstall", "--apply")
@@ -121,3 +126,14 @@ class OpenCodeInstallation(unittest.TestCase):
         self.assertEqual((self.home / "AGENTS.md").read_bytes(), codex_agents)
         self.cli("uninstall", "--apply", host="codex")
         self.assertEqual(self.plugin.read_bytes(), b"// local changes")
+
+    def test_plugin_migration(self):
+        self.cli("install", "--opencode-v1", "--apply")
+        legacy = self.plugin.read_bytes()
+        self.assertIn(b"client.session.messages", legacy)
+        self.cli("update", "--apply")
+        self.assertEqual(legacy, self.plugin.read_bytes())
+        self.cli("update", "--no-opencode-v1", "--apply")
+        self.assertIn(b"ctx.session.get", self.plugin.read_bytes())
+        self.cli("restore", "--apply")
+        self.assertEqual(legacy, self.plugin.read_bytes())

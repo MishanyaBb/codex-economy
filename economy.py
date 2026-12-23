@@ -20,12 +20,22 @@ OPEN = Path(os.environ.get("OPENCODE_CONFIG_DIR") or XDG / "opencode").resolve()
 RTK = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "rtk/config.toml"
 BEGIN, END = "<!-- Codex Economy begin -->", "<!-- Codex Economy end -->"
 SKILLS = ("codex-handoff", "unity-check", "unity-map", "unity-log", "unity-refs")
-CODEX_FILES = ("profiles/unity-live.md", "codex_meter.py", "Run-Codex-Meter.cmd",
-               "check-unity-economy.py", "Check-Unity-Economy.cmd", "skills/unity-refs/scripts/refs.py") + tuple(
-    f"skills/{name}/{file}" for name in SKILLS for file in ("SKILL.md", "agents/openai.yaml"))
+SHARED = ("profiles/unity-live.md",) + tuple(
+    f"skills/{name}/{file}" for name in SKILLS for file in ("SKILL.md", "agents/openai.yaml")) + ("skills/unity-refs/scripts/refs.py",)
+CODEX_FILES = ("codex_meter.py", "Run-Codex-Meter.cmd",
+               "check-unity-economy.py", "Check-Unity-Economy.cmd")
 FILES = ("scripts/eco_store.py", "scripts/eco_log.py", "scripts/eco_map.py",
          "scripts/eco_verify.py", "scripts/eco_handoff.py","scripts/eco_dev.py", "scripts/eco_profiles.py", "profiles/general.md",
          "profiles/unity.md", "profiles/1c.md", "economy-check.md", "usage.md", "INSTALL.md", "VERSION", "LICENSE")
+
+
+def executable(name):
+    path = shutil.which(name)
+    if not path and name == "opencode" and os.environ.get("LOCALAPPDATA"):
+        desktop = Path(os.environ["LOCALAPPDATA"]) / "Programs/ai.opencode.desktop/opencode-cli.exe"
+        if desktop.is_file():
+            return str(desktop)
+    return path
 
 
 def detect_host(host):
@@ -37,7 +47,7 @@ def detect_host(host):
         return "opencode"
     if os.environ.get("CODEX_THREAD_ID"):
         return "codex"
-    available = [h for h in ("codex", "opencode") if shutil.which(h)]
+    available = [h for h in ("codex", "opencode") if executable(h)]
     if len(available) == 1:
         return available[0]
     raise ValueError("Specify --host codex or --host opencode")
@@ -134,6 +144,7 @@ def context_hooks(raw, server):
 
 def opencode_options(args, previous, rtk):
     options = previous.get("opencode", {}).copy()
+    options["legacy"] = previous.get("opencode", {}).get("legacy", False) if args.opencode_v1 is None else args.opencode_v1
     options["rtk"] = shutil.which("rtk") if rtk else None
     mcp = options.setdefault("mcp", {}).copy()
     options["mcp"] = mcp
@@ -168,6 +179,7 @@ def main():
     parser.add_argument("--serena", action="store_true", help="OpenCode: enable installed Serena MCP")
     parser.add_argument("--context-mode", type=Path, metavar="SERVER.MJS", help="OpenCode MCP or Codex hooks for a registered Context Mode server")
     parser.add_argument("--helper-model", help="OpenCode: optional provider/model for economy-helper")
+    parser.add_argument("--opencode-v1", action=argparse.BooleanOptionalAction, default=None, help="Use legacy OpenCode 1.x plugin")
     parser.add_argument("--rtk", action="store_true", help="Enable RTK through the selected host")
     parser.add_argument("--reset-integrations", action="store_true",
                         help="OpenCode: reset RTK, MCP and helper model before applying selected options")
@@ -181,12 +193,13 @@ def main():
     BASE = HOME / "codex-economy"
     STATE = BASE / "history.json"
     PATHS = {key: BASE / key for key in FILES}
+    PATHS.update({k: (HOME if k.startswith("skills/") else BASE) / k for k in SHARED})
     PATHS["agents"] = HOME / "AGENTS.md"
     if oc:
         PATHS.update(plugin=HOME / "plugins/codex-economy.js", helper=HOME / "agents/economy-helper.md")
     else:
         PATHS.update({key: (HOME if key.startswith("skills/") else BASE) / key for key in CODEX_FILES})
-        if args.serena or args.helper_model or args.reset_integrations:
+        if args.opencode_v1 is not None or args.serena or args.helper_model or args.reset_integrations:
             raise ValueError("OpenCode options require --host opencode")
         PATHS.update(hooks=HOME / "hooks.json", rtk=RTK)
     print("Host:", host, HOME)
@@ -208,7 +221,7 @@ def main():
                 options = history[-1]["opencode"]
                 print("MCP requested:", list(options["mcp"]), "Helper:", options.get("model", "default"))
         for tool in ("git", "rg", "rtk", "ast-grep", "serena", host, "node" if oc else "ccusage"):
-            print(tool, shutil.which(tool) or "missing")
+            print(tool, executable(tool) or "missing")
         if not drift:
             return
     if drift:
@@ -226,7 +239,7 @@ def main():
             raise ValueError("Install RTK first or omit --rtk")
         source = SRC / "opencode" if oc else SRC
         options = opencode_options(args, previous, rtk) if oc else {}
-        files = FILES + ("plugin", "helper") if oc else FILES + CODEX_FILES
+        files = FILES + SHARED + (("plugin", "helper") if oc else CODEX_FILES)
         for key in files:
             if key.startswith("skills/unity-") and "unity" not in profiles.split():
                 if key in known:
@@ -239,7 +252,7 @@ def main():
                 targets[key] = None
                 continue
             if key == "plugin":
-                js = (source / "plugin.js").read_text("utf8")
+                js = (source / ("plugin-v1.js" if options["legacy"] else "plugin.js")).read_text("utf8")
                 value = js.replace("/* ECONOMY_OPTIONS */ {}", json.dumps(options)).encode()
             elif key == "helper":
                 agent = (source / "agent.md").read_text("utf8")

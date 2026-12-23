@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import {readFileSync} from "node:fs"
 import {spawnSync} from "node:child_process"
 
-const source = readFileSync(new URL("../opencode/plugin.js", import.meta.url), "utf8")
+const source = readFileSync(new URL("../opencode/plugin-v1.js", import.meta.url), "utf8")
 async function plugin(options = {}, client = {}) {
   const js = source.replace("/* ECONOMY_OPTIONS */ {}", () => JSON.stringify(options))
   const mod = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"))
