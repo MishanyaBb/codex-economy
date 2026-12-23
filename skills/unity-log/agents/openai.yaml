@@ -1,0 +1,3 @@
+interface:
+  display_name: "Unity Log"
+  short_description: "Краткая диагностика журналов Unity"

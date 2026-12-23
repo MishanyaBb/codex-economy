@@ -1,6 +1,7 @@
-"""Local Codex helpers. All paths are explicit; only memory writes outside scratch space."""
+"""Local Codex helpers. All paths are explicit; maps and handoff notes use external project memory."""
 import argparse
-import hashlib
+import eco_verify, eco_handoff, eco_log, eco_map
+from eco_store import folder_for
 import json
 import os
 from pathlib import Path
@@ -56,18 +57,8 @@ def scene(args):
 
 
 def memory(args):
-    root = args.path
-    if not root.is_dir():
-        raise ValueError("Expected a project directory")
-    key = hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    if BASE.parent.name == "codex-economy" and (BASE.parent / "history.json").is_file():
-        home = BASE.parent.parent
-    folder = home / "project-maps" / key
+    folder = folder_for(args.path,args.init)
     if args.init:
-        if folder.resolve().is_relative_to(root):
-            raise ValueError("Project would contain its own private map")
-        folder.mkdir(parents=True, exist_ok=True)
         for topic in ("architecture", "decisions", "mechanics", "issues", "verification"):
             try:
                 with (folder / (topic + ".md")).open("x", encoding="utf-8") as stream:
@@ -84,7 +75,13 @@ def pipeline(root, group, action, *options):
         cmd.extend(["--", *options])
     result = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=150)
     if result.returncode:
-        raise ValueError(f"{group} {action} ({result.returncode}): " + (result.stderr + result.stdout)[:1500])
+        detail=result.stderr.strip()
+        records=result.stdout.splitlines()
+        if group=="test":
+            relevant=[line for line in records if '"Failed"' in line or '"failed":' in line]
+            if relevant:
+                records=relevant
+        raise ValueError(f"{group} {action} ({result.returncode}): " + detail[:450] + "\\n".join(records)[:1000])
     if not result.stdout.strip():
         return []
     try:
@@ -102,51 +99,7 @@ def pipeline(root, group, action, *options):
 
 
 def verify(args):
-    root = args.path
-    state = pipeline(root, "editor", "status")
-    if state.get("playMode") != "stopped" or state.get("compiling") or state.get("domainReloadInProgress"):
-        raise ValueError("Wait for Edit Mode and idle compilation before verifying.")
-    if state.get("sceneDirty") and args.filter:
-        raise ValueError("Unsaved scene. Run checks without --filter or finish your scene edits first.")
-    start = pipeline(root, "script", "recompile")
-    deadline = time.monotonic() + 150
-    current = start
-    while current.get("status") not in ("completed", "up_to_date"):
-        if current.get("failed") or current.get("status") in ("failed", "superseded", "idle"):
-            raise ValueError(str(current)[:1200])
-        if time.monotonic() > deadline:
-            raise ValueError("Compilation timeout")
-        time.sleep(2)
-        try:
-            current = pipeline(root, "script", "recompile_status")
-        except ValueError:
-            # The endpoint briefly disappears on a domain reload.
-            if time.monotonic() > deadline:
-                raise
-            continue
-        if start.get("id") and current.get("id") != start["id"]:
-            raise ValueError("Compilation changed; check the current Editor status.")
-    if current.get("failed") or current.get("compilationFailed"):
-        raise ValueError(str(current)[:1200])
-    print("Editor compilation:", current["status"])
-    failed = analyze(args)
-    if args.filter:
-        rows = pipeline(root, "test", "run", "--mode", "editor", "--filter", args.filter, "--timeout", "120")
-        if isinstance(rows, dict):
-            rows = rows.get("results", [rows])
-        if not rows:
-            raise ValueError("No matching EditMode tests")
-        failures = [item for item in rows if item.get("status") != "Passed"]
-        print(f"EditMode: {len(rows) - len(failures)}/{len(rows)} passed")
-        for item in failures[:5]:
-            print(str(item)[:500])
-        failed |= bool(failures)
-    status = pipeline(root, "console", "status")
-    truth = status.get("groundTruth")
-    if not truth or truth.get("compiling") or truth.get("compilationFailed") or truth.get("consoleErrors") != 0:
-        raise ValueError("Inspect Unity console: " + str(status)[:800])
-    print("Console: 0 errors,", truth.get("consoleWarnings"), "warnings")
-    return int(failed)
+    return eco_verify.verify(args,pipeline,analyze)
 
 
 def assemblies(root, target):
@@ -212,11 +165,12 @@ def analyze(args):
             issues = [r for r in results if r["ruleId"].startswith(("UNT","AD","CS8032","CS9057"))
                       or r.get("level") == "error"]
             print(f"{rsp.stem}: {len(sources)} sources, {len(issues)} diagnostics, csc={check.returncode}")
-            for r in issues:
+            for r in issues[:12]:
                 location = (r.get("locations") or [{}])[0].get("physicalLocation", {})
                 file = location.get("artifactLocation", {}).get("uri", "")
                 row = location.get("region", {}).get("startLine", "")
                 print(file, row, r["ruleId"], r["message"]["text"])
+            if len(issues)>12: print("More diagnostics:", len(issues)-12)
             failed |= bool(check.returncode or any(not r["ruleId"].startswith("UNT") for r in issues))
     return int(failed)
 
@@ -239,7 +193,9 @@ def main():
         else:
             sub.add_argument("--file", help="Project-relative .cs file to select an assembly")
             if operation is verify:
-                sub.add_argument("--filter", help="Run matching EditMode tests")
+                eco_verify.register(sub)
+    for extension in (eco_handoff,eco_log,eco_map):
+        extension.register(commands)
     from eco_profiles import profile, bsl, xml
     for op in (profile,bsl,xml):
         sub=commands.add_parser(op.__name__)
@@ -247,7 +203,7 @@ def main():
         if op is bsl: sub.add_argument("--config")
         sub.set_defaults(run=op)
     args = parser.parse_args()
-    args.path = args.path.resolve(strict=True)
+    args.path = args.path.resolve(strict=args.run is not eco_log.run)
     return args.run(args)
 
 

@@ -1,0 +1,3 @@
+interface:
+  display_name: "Unity References"
+  short_description: "Поиск ссылок на скрипты и ассеты Unity"

@@ -95,3 +95,27 @@ class Installation(unittest.TestCase):
         self.cli("uninstall", "--apply")
         for path in (self.agents, self.rtk, self.hooks, self.base / "profiles/unity.md"):
             self.assertFalse(path.exists())
+
+    def test_codex_bundle(self):
+        server = self.root / "server.mjs"
+        server.touch()
+        server.with_name("hook.mjs").touch()
+        (self.root / ("node.exe" if os.name == "nt" else "node")).touch(mode=0o755)
+        args = ("--profiles", "unity", "--rtk", "--context-mode", str(server), "--apply")
+        self.cli("install", *args)
+        self.assertIn("Already up to date", self.cli("update", *args))
+        self.assertEqual(len(json.loads(self.hooks.read_bytes())["hooks"]["PreToolUse"]), 2)
+        self.assertEqual(len(list(self.home.glob("skills/*/SKILL.md"))), 5)
+        subprocess.run([sys.executable, "-B", str(self.base/"scripts/eco_dev.py"), "--help"],
+                       env=self.env, capture_output=True, check=True)
+        self.cli("uninstall", "--apply")
+        self.assertFalse(self.hooks.exists())
+        self.assertFalse(list(self.home.glob("skills/*/SKILL.md")))
+
+    def test_existing_skill(self):
+        skill = self.home / "skills/unity-map/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_bytes(b"personal")
+        self.cli("install", "--profiles", "unity", "--apply", success=False)
+        self.assertFalse(self.agents.exists())
+        self.assertEqual(skill.read_bytes(), b"personal")

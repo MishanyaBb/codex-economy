@@ -13,11 +13,17 @@
 
 ## Дополнительные MCP
 
-Только по выбору пользователя. Сначала проверь `codex mcp get ИМЯ` без вывода секретов, пропусти существующие регистрации. Перед добавлением сохрани локальную закрытую копию config.toml вне репозитория, если файл есть. Сверь синтаксис с `codex mcp add --help`. Не добавляй хуки Context Mode поверх RTK.
+Только по выбору пользователя. Сначала проверь `codex mcp get ИМЯ` без вывода секретов, пропусти существующие регистрации. Перед добавлением сохрани локальную закрытую копию config.toml вне репозитория, если файл есть. Сверь синтаксис с `codex mcp add --help`. Не запускай context-mode setup повторно. Проверь отсутствие дублирующих регистраций и обработчиков.
 
 - Serena при наличии CLI — `codex mcp add serena -- serena start-mcp-server --context codex --mode no-onboarding --mode no-memories --enable-web-dashboard false`. Сверь поддерживаемые параметры с локальным --help.
 - Context Mode при наличии Node.js и npm — установи `npm install --prefix "$env:LOCALAPPDATA\CodexEconomy\context" context-mode@2.2.21` в отдельный новый каталог. Проверь наличие node_modules/context-mode/server.mjs. Зарегистрируй `codex mcp add context_mode -- node "$env:LOCALAPPDATA\CodexEconomy\context\node_modules\context-mode\server.mjs" --agent codex`. При несовпадении структуры пакета остановись и укажи причину.
 - Проверь регистрации и доступность инструментов в новом чате отдельно. Запиши только имена добавленных серверов и поставленных пакетов в локальную заметку вне Git.
+
+### Обработчики Context Mode для Codex
+
+Для полной установки после регистрации context_mode проверь Node в PATH, server.mjs и соседний hook.mjs. Задай $server равным абсолютному пути к зарегистрированному server.mjs. Проверь план `python economy.py update --host codex --context-mode "$server"`, затем повтори с --apply. Этот параметр добавляет четыре обработчика в hooks.json и сохраняет RTK. Регистрация MCP выполняется отдельно. При конфликте оставь прежние настройки. Предложи просмотреть обработчики после перезапуска. Проверь Check-Unity-Economy.cmd при наличии Unity CLI и RTK. Если обработчики добавлены отдельным обновлением, restore отменит сначала это обновление. Для полного удаления используй uninstall.
+
+Для Unity проверь доступность Unity CLI и официального плагина Unity в Codex. Для автономного анализа и 1С проверь переменные из README.md. Не копируй чужие пути SDK. Для PDF по желанию пользователя доступен MarkItDown через `uv tool install markitdown[pdf]`. Новые зависимости учитывай отдельно от отката установщика.
 
 ## Обнови экономичный режим
 

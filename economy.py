@@ -19,7 +19,12 @@ XDG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 OPEN = Path(os.environ.get("OPENCODE_CONFIG_DIR") or XDG / "opencode").resolve()
 RTK = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") / "rtk/config.toml"
 BEGIN, END = "<!-- Codex Economy begin -->", "<!-- Codex Economy end -->"
-FILES = ("scripts/eco_dev.py", "scripts/eco_profiles.py", "profiles/general.md",
+SKILLS = ("codex-handoff", "unity-check", "unity-map", "unity-log", "unity-refs")
+CODEX_FILES = ("profiles/unity-live.md", "codex_meter.py", "Run-Codex-Meter.cmd",
+               "check-unity-economy.py", "Check-Unity-Economy.cmd", "skills/unity-refs/scripts/refs.py") + tuple(
+    f"skills/{name}/{file}" for name in SKILLS for file in ("SKILL.md", "agents/openai.yaml"))
+FILES = ("scripts/eco_store.py", "scripts/eco_log.py", "scripts/eco_map.py",
+         "scripts/eco_verify.py", "scripts/eco_handoff.py","scripts/eco_dev.py", "scripts/eco_profiles.py", "profiles/general.md",
          "profiles/unity.md", "profiles/1c.md", "economy-check.md", "usage.md", "INSTALL.md", "VERSION", "LICENSE")
 
 
@@ -106,6 +111,27 @@ def plan_rtk(old):
     return {"rtk": config, "hooks": raw}
 
 
+def context_hooks(raw, server):
+    hook = Path(server).resolve(strict=True).with_name("hook.mjs")
+    if not hook.is_file() or not shutil.which("node"):
+        raise ValueError("Context Mode requires Node and hook.mjs beside server.mjs")
+    data = json.loads(raw.decode("utf-8-sig")) if raw else {}
+    command = f'node "{hook}" --agent codex'
+    changed = False
+    for event in ("PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit"):
+        rows = data.setdefault("hooks", {}).setdefault(event, [])
+        row = {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
+        if event.endswith("ToolUse"):
+            row["matcher"] = "^(Bash|apply_patch|mcp__context_mode__ctx_.*)$"
+        matches = [item for item in rows if "hook.mjs" in str(item)]
+        if matches and matches != [row]:
+            raise ValueError("Review existing Context Mode hooks before installing")
+        if not matches:
+            rows.append(row)
+            changed = True
+    return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode() if changed else raw
+
+
 def opencode_options(args, previous, rtk):
     options = previous.get("opencode", {}).copy()
     options["rtk"] = shutil.which("rtk") if rtk else None
@@ -140,7 +166,7 @@ def main():
     parser.add_argument("--profiles", nargs="+", choices=["general", "1c", "unity"])
     parser.add_argument("--host", choices=["auto", "codex", "opencode"], default="auto")
     parser.add_argument("--serena", action="store_true", help="OpenCode: enable installed Serena MCP")
-    parser.add_argument("--context-mode", type=Path, metavar="SERVER.MJS", help="OpenCode: enable Context Mode MCP")
+    parser.add_argument("--context-mode", type=Path, metavar="SERVER.MJS", help="OpenCode MCP or Codex hooks for a registered Context Mode server")
     parser.add_argument("--helper-model", help="OpenCode: optional provider/model for economy-helper")
     parser.add_argument("--rtk", action="store_true", help="Enable RTK through the selected host")
     parser.add_argument("--reset-integrations", action="store_true",
@@ -159,11 +185,12 @@ def main():
     if oc:
         PATHS.update(plugin=HOME / "plugins/codex-economy.js", helper=HOME / "agents/economy-helper.md")
     else:
-        if args.serena or args.context_mode or args.helper_model or args.reset_integrations:
+        PATHS.update({key: (HOME if key.startswith("skills/") else BASE) / key for key in CODEX_FILES})
+        if args.serena or args.helper_model or args.reset_integrations:
             raise ValueError("OpenCode options require --host opencode")
         PATHS.update(hooks=HOME / "hooks.json", rtk=RTK)
     print("Host:", host, HOME)
-    for folder in {BASE, *(p.parent for p in PATHS.values())}:
+    for folder in {BASE, HOME / "skills", *(HOME / "skills" / n for n in SKILLS), *(p.parent for p in PATHS.values())}:
         if folder.is_symlink() or folder.is_junction():
             raise ValueError(f"Directory link refused: {folder}")
     state = read(STATE)
@@ -199,12 +226,16 @@ def main():
             raise ValueError("Install RTK first or omit --rtk")
         source = SRC / "opencode" if oc else SRC
         options = opencode_options(args, previous, rtk) if oc else {}
-        files = FILES + ("plugin", "helper") if oc else FILES
+        files = FILES + ("plugin", "helper") if oc else FILES + CODEX_FILES
         for key in files:
+            if key.startswith("skills/unity-") and "unity" not in profiles.split():
+                if key in known:
+                    targets[key] = None
+                continue
             old.setdefault(key, read(PATHS[key]))
             if key not in known and old[key] is not None:
                 raise ValueError(f"Unmanaged file: {PATHS[key]}")
-            if key.startswith("profiles/") and Path(key).stem not in profiles.split():
+            if key.startswith("profiles/") and Path(key).stem.removesuffix("-live") not in profiles.split():
                 targets[key] = None
                 continue
             if key == "plugin":
@@ -221,7 +252,7 @@ def main():
                 value = (SRC / key).read_bytes()
             if key == "INSTALL.md":
                 value = value.replace(b"@CHECKOUT@", str(SRC).encode())
-            if key == "economy-check.md":
+            if key in ("economy-check.md", "profiles/unity.md"):
                 value = value.replace(b"~/.codex/", (BASE.as_posix()+"/").encode())
             targets[key] = value
         old.setdefault("agents", read(PATHS["agents"]))
@@ -230,6 +261,9 @@ def main():
             for key in ("rtk", "hooks"):
                 old.setdefault(key, read(PATHS[key]))
             targets.update(plan_rtk(old))
+        if not oc and args.context_mode:
+            old.setdefault("hooks", read(PATHS["hooks"]))
+            targets["hooks"] = context_hooks(targets.get("hooks", old["hooks"]), args.context_mode)
         changes = {k: v for k, v in targets.items() if old[k] != v}
         if not changes and previous.get("rtk") == rtk:
             print("Already up to date")

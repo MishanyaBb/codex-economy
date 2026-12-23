@@ -1,0 +1,3 @@
+interface:
+  display_name: "Unity Check"
+  short_description: "Компиляция и выборочные тесты Unity"
